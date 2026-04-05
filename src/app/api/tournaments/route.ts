@@ -1,8 +1,25 @@
 import { NextRequest, NextResponse } from "next/server";
-import type { TournamentApiResponse, TournamentEvent, TournamentStatus } from "@/types/tournaments";
+import type {
+  TournamentApiResponse,
+  TournamentCompetitor,
+  TournamentEvent,
+  TournamentStatus,
+  TournamentVenueAddress,
+} from "@/types/tournaments";
+import { GOLF_TOURS, type GolfTourId } from "@/types/tournaments";
 
 type EspnScoreboardResponse = {
   events?: EspnEvent[];
+};
+
+type EspnCompetitor = {
+  athlete?: { displayName?: string };
+  score?: string | { displayValue?: string; value?: number | string };
+  status?: {
+    thru?: number;
+    position?: { id?: string | number; displayName?: string };
+  };
+  linescores?: Array<{ displayValue?: string; value?: string | number }>;
 };
 
 type EspnEvent = {
@@ -10,9 +27,11 @@ type EspnEvent = {
   name?: string;
   shortName?: string;
   date?: string;
+  endDate?: string;
   status?: {
     type?: {
       state?: string;
+      name?: string;
       description?: string;
       detail?: string;
     };
@@ -20,12 +39,10 @@ type EspnEvent = {
   competitions?: Array<{
     venue?: {
       fullName?: string;
-      address?: {
-        city?: string;
-        state?: string;
-        country?: string;
-      };
+      address?: TournamentVenueAddress;
     };
+    competitors?: EspnCompetitor[];
+    prizes?: Array<{ value?: string }>;
   }>;
   links?: Array<{
     rel?: string[];
@@ -38,15 +55,29 @@ type NominatimResult = {
   lon: string;
 };
 
-type EspnStatusType = {
-  state?: string;
-  description?: string;
-  detail?: string;
+type CoreEventResponse = {
+  displayPurse?: string;
+  purse?: string;
+  venues?: Array<{ $ref?: string }>;
 };
 
-const ESPN_BASE_URL = "https://site.api.espn.com/apis/site/v2/sports/golf";
+type CoreVenueResponse = {
+  fullName?: string;
+  address?: TournamentVenueAddress;
+};
+
+const ESPN_SITE_BASE = "https://site.api.espn.com/apis/site/v2/sports/golf";
+const ESPN_CORE_BASE = "https://sports.core.api.espn.com/v2/sports/golf/leagues";
 const NOMINATIM_URL = "https://nominatim.openstreetmap.org/search";
-const NOMINATIM_REQUEST_GAP_MS = 1000;
+const NOMINATIM_REQUEST_GAP_MS = 1100;
+
+function tournamentsLog(message: string, data?: Record<string, unknown>) {
+  if (data !== undefined) {
+    console.log("[tournaments]", message, data);
+  } else {
+    console.log("[tournaments]", message);
+  }
+}
 
 const geocodeCache = new Map<string, { lat: number; lng: number }>();
 let geocodeQueue: Promise<void> = Promise.resolve();
@@ -54,86 +85,166 @@ let lastGeocodeAt = 0;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function parseDateRange(week: string) {
-  const start = new Date(`${week}T00:00:00Z`);
-  if (Number.isNaN(start.getTime())) {
-    return null;
-  }
+const VALID_TOUR_IDS = new Set<string>(GOLF_TOURS.map((t) => t.id));
 
-  const end = new Date(start);
+function normalizeWeekToMondayUTC(week: string): Date | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(week);
+  if (!m) return null;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  if (Number.isNaN(dt.getTime())) return null;
+  const day = dt.getUTCDay();
+  const diff = day === 0 ? -6 : 1 - day;
+  dt.setUTCDate(dt.getUTCDate() + diff);
+  dt.setUTCHours(0, 0, 0, 0);
+  return dt;
+}
+
+function getSundayEndUTC(monday: Date): Date {
+  const end = new Date(monday);
   end.setUTCDate(end.getUTCDate() + 6);
-  return { start, end };
+  end.setUTCHours(23, 59, 59, 999);
+  return end;
 }
 
-function toEspnDateRange(start: Date, end: Date) {
-  const format = (date: Date) => {
-    const y = date.getUTCFullYear();
-    const m = `${date.getUTCMonth() + 1}`.padStart(2, "0");
-    const d = `${date.getUTCDate()}`.padStart(2, "0");
-    return `${y}${m}${d}`;
-  };
-
-  return `${format(start)}-${format(end)}`;
+function espnDateYYYYMMDD(d: Date): string {
+  const y = d.getUTCFullYear();
+  const m = `${d.getUTCMonth() + 1}`.padStart(2, "0");
+  const day = `${d.getUTCDate()}`.padStart(2, "0");
+  return `${y}${m}${day}`;
 }
 
-function formatDateLabel(dateInput?: string) {
-  if (!dateInput) {
-    return "Date TBD";
-  }
-
-  const date = new Date(dateInput);
-  if (Number.isNaN(date.getTime())) {
-    return "Date TBD";
-  }
-
-  return new Intl.DateTimeFormat("en-US", {
-    month: "short",
-    day: "numeric",
-  }).format(date);
+function midWeekDateFromMonday(monday: Date): string {
+  const mid = new Date(monday);
+  mid.setUTCDate(mid.getUTCDate() + 3);
+  return espnDateYYYYMMDD(mid);
 }
 
-function getStatus(statusType?: EspnStatusType): {
-  status: TournamentStatus;
-  label: string;
-} {
-  const state = statusType?.state?.toLowerCase();
-  const label = statusType?.description ?? statusType?.detail ?? "Unknown";
-
-  if (state === "pre") {
-    return { status: "upcoming", label: "Upcoming" };
-  }
-  if (state === "in") {
-    return { status: "in_progress", label: "In Progress" };
-  }
-  if (state === "post") {
-    return { status: "completed", label: "Completed" };
-  }
-  return { status: "unknown", label };
-}
-
-function inRequestedWeek(eventDate: string | undefined, weekStart: Date, weekEnd: Date) {
-  if (!eventDate) {
-    return true;
-  }
-
+function inRequestedWeek(
+  eventDate: string | undefined,
+  weekStart: Date,
+  weekEnd: Date,
+): boolean {
+  if (!eventDate) return true;
   const date = new Date(eventDate);
-  if (Number.isNaN(date.getTime())) {
-    return true;
-  }
-
+  if (Number.isNaN(date.getTime())) return true;
   return date >= weekStart && date <= weekEnd;
 }
 
-async function geocodeVenue(venueName: string) {
-  const normalizedVenue = venueName.trim().toLowerCase();
-  if (!normalizedVenue) {
-    return null;
+function formatDateRangeLabel(startIso?: string, endIso?: string | null): string {
+  if (!startIso) return "Date TBD";
+  const startDate = new Date(startIso);
+  if (Number.isNaN(startDate.getTime())) return "Date TBD";
+  const opts: Intl.DateTimeFormatOptions = { month: "short", day: "numeric" };
+  if (!endIso) {
+    return startDate.toLocaleDateString("en-US", opts);
+  }
+  const endDate = new Date(endIso);
+  if (Number.isNaN(endDate.getTime())) {
+    return startDate.toLocaleDateString("en-US", opts);
+  }
+  if (startDate.getTime() === endDate.getTime()) {
+    return startDate.toLocaleDateString("en-US", opts);
+  }
+  const sameMonth =
+    startDate.getMonth() === endDate.getMonth() &&
+    startDate.getFullYear() === endDate.getFullYear();
+  if (sameMonth) {
+    return `${startDate.toLocaleDateString("en-US", { month: "short", day: "numeric" })} – ${endDate.getDate()}`;
+  }
+  return `${startDate.toLocaleDateString("en-US", opts)} – ${endDate.toLocaleDateString("en-US", opts)}`;
+}
+
+function getStatusFromEspn(statusType?: {
+  state?: string;
+  name?: string;
+  description?: string;
+  detail?: string;
+}): { status: TournamentStatus; label: string; statusTypeName?: string } {
+  const name = statusType?.name ?? "";
+  if (name === "STATUS_IN_PROGRESS") {
+    return { status: "in_progress", label: "● LIVE", statusTypeName: name };
+  }
+  if (name === "STATUS_FINAL") {
+    return { status: "completed", label: "✓ Final", statusTypeName: name };
+  }
+  if (name === "STATUS_SCHEDULED") {
+    return { status: "upcoming", label: statusType?.detail ?? "Upcoming", statusTypeName: name };
   }
 
-  const cached = geocodeCache.get(normalizedVenue);
-  if (cached) {
-    return cached;
+  const state = statusType?.state?.toLowerCase();
+  const label = statusType?.description ?? statusType?.detail ?? "Unknown";
+  if (state === "pre") {
+    return { status: "upcoming", label, statusTypeName: name || undefined };
   }
+  if (state === "in") {
+    return { status: "in_progress", label, statusTypeName: name || undefined };
+  }
+  if (state === "post") {
+    return { status: "completed", label, statusTypeName: name || undefined };
+  }
+  return { status: "unknown", label, statusTypeName: name || undefined };
+}
+
+function parseScoreValue(raw: EspnCompetitor["score"]): number | null {
+  if (raw == null) return null;
+  if (typeof raw === "string") {
+    const n = parseFloat(raw);
+    return Number.isNaN(n) ? null : n;
+  }
+  if (typeof raw.value === "number") return raw.value;
+  if (typeof raw.value === "string") {
+    const n = parseFloat(raw.value);
+    return Number.isNaN(n) ? null : n;
+  }
+  return null;
+}
+
+function scoreDisplayFromRaw(raw: EspnCompetitor["score"]): string | null {
+  if (raw == null) return null;
+  if (typeof raw === "string") {
+    const n = parseFloat(raw);
+    if (Number.isNaN(n)) return raw;
+    if (n === 0) return "E";
+    return n < 0 ? String(n) : `+${n}`;
+  }
+  const dv = raw.displayValue;
+  if (dv != null && dv !== "") return dv;
+  const v = raw.value;
+  if (v === undefined || v === null) return null;
+  const n = typeof v === "number" ? v : parseFloat(String(v));
+  if (Number.isNaN(n)) return String(v);
+  if (n === 0) return "E";
+  return n < 0 ? String(n) : `+${n}`;
+}
+
+function mapCompetitors(raw: EspnCompetitor[] | undefined): TournamentCompetitor[] {
+  if (!raw?.length) return [];
+  return raw.map((c) => {
+    const displayName = c.athlete?.displayName?.trim() || "Player";
+    const linescores = (c.linescores ?? []).map((ls) => ({
+      displayValue: String(ls.displayValue ?? ls.value ?? "—"),
+    }));
+    return {
+      displayName,
+      scoreValue: parseScoreValue(c.score),
+      scoreDisplay: scoreDisplayFromRaw(c.score),
+      positionDisplay: c.status?.position?.displayName ?? null,
+      positionId: c.status?.position?.id ?? null,
+      thru: c.status?.thru ?? null,
+      linescores,
+    };
+  });
+}
+
+async function geocodeQuery(query: string): Promise<{ lat: number; lng: number } | null> {
+  const normalized = query.trim().toLowerCase();
+  if (!normalized) return null;
+
+  const cached = geocodeCache.get(normalized);
+  if (cached) return cached;
 
   let result: { lat: number; lng: number } | null = null;
 
@@ -145,12 +256,15 @@ async function geocodeVenue(venueName: string) {
     }
 
     const params = new URLSearchParams({
-      q: venueName,
+      q: query,
       format: "jsonv2",
       limit: "1",
     });
 
-    const response = await fetch(`${NOMINATIM_URL}?${params.toString()}`, {
+    const nominatimUrl = `${NOMINATIM_URL}?${params.toString()}`;
+    tournamentsLog("fetch geocode", { query, url: nominatimUrl });
+
+    const response = await fetch(nominatimUrl, {
       headers: {
         "User-Agent": "golf-dashboard-app/1.0 (contact: local-dev)",
         Accept: "application/json",
@@ -160,12 +274,14 @@ async function geocodeVenue(venueName: string) {
     lastGeocodeAt = Date.now();
 
     if (!response.ok) {
+      tournamentsLog("geocode response error", { query, status: response.status });
       return;
     }
 
     const payload = (await response.json()) as NominatimResult[];
     const firstHit = payload[0];
     if (!firstHit) {
+      tournamentsLog("geocode no results", { query, resultCount: payload.length });
       return;
     }
 
@@ -176,89 +292,216 @@ async function geocodeVenue(venueName: string) {
     }
 
     result = { lat, lng };
-    geocodeCache.set(normalizedVenue, result);
+    geocodeCache.set(normalized, result);
+    tournamentsLog("geocode ok", { query, lat, lng });
   });
 
   await geocodeQueue;
   return result;
 }
 
-function getVenueName(event: EspnEvent) {
-  const venue = event.competitions?.[0]?.venue;
-  const fullName = venue?.fullName?.trim();
-  if (fullName) {
-    return fullName;
+async function fetchScoreboardEvents(tourId: string, datesParam: string): Promise<EspnEvent[]> {
+  const scoreboardUrl = `${ESPN_SITE_BASE}/${encodeURIComponent(tourId)}/scoreboard?dates=${datesParam}`;
+  tournamentsLog("fetch ESPN scoreboard", { tourId, scoreboardUrl });
+  const res = await fetch(scoreboardUrl, { cache: "no-store" });
+  if (!res.ok) {
+    tournamentsLog("ESPN response error", { tourId, status: res.status });
+    return [];
   }
+  const data = (await res.json()) as EspnScoreboardResponse;
+  return data.events ?? [];
+}
 
-  const city = venue?.address?.city?.trim();
-  const state = venue?.address?.state?.trim();
-  const country = venue?.address?.country?.trim();
+async function fetchCoreVenueAndPurse(
+  tourId: string,
+  eventId: string,
+): Promise<{ venue: CoreVenueResponse | null; purse: string | null }> {
+  try {
+    const url = `${ESPN_CORE_BASE}/${encodeURIComponent(tourId)}/events/${encodeURIComponent(eventId)}?lang=en`;
+    const r = await fetch(url, { cache: "no-store" });
+    if (!r.ok) return { venue: null, purse: null };
+    const d = (await r.json()) as CoreEventResponse;
+    const purse = d.displayPurse ?? d.purse ?? null;
+    const venueRef = d.venues?.[0]?.["$ref"];
+    if (!venueRef) return { venue: null, purse };
+    const vr = await fetch(venueRef.replace(/^http:\/\//, "https://"), { cache: "no-store" });
+    if (!vr.ok) return { venue: null, purse };
+    const venue = (await vr.json()) as CoreVenueResponse;
+    return { venue, purse };
+  } catch {
+    return { venue: null, purse: null };
+  }
+}
+
+function getVenueFromScoreboard(event: EspnEvent): {
+  fullName: string;
+  address: TournamentVenueAddress | null;
+} {
+  const venue = event.competitions?.[0]?.venue;
+  const fullName = venue?.fullName?.trim() || "";
+  const addr = venue?.address;
+  if (fullName) {
+    return {
+      fullName,
+      address: addr?.city || addr?.state || addr?.country ? (addr as TournamentVenueAddress) : null,
+    };
+  }
+  const city = addr?.city?.trim();
+  const state = addr?.state?.trim();
+  const country = addr?.country?.trim();
   const fallback = [city, state, country].filter(Boolean).join(", ");
-  return fallback || "Venue TBD";
+  return { fullName: fallback || "Venue TBD", address: addr ?? null };
+}
+
+function buildGeocodeQuery(
+  coreVenue: CoreVenueResponse | null,
+  scoreboardVenue: { fullName: string; address: TournamentVenueAddress | null },
+  tournamentName: string,
+): string | null {
+  const addr = coreVenue?.address ?? scoreboardVenue.address;
+  if (addr?.city) {
+    const q = [addr.city, addr.state || addr.country].filter(Boolean).join(", ");
+    if (q.trim()) return q.trim();
+  }
+  if (scoreboardVenue.fullName && scoreboardVenue.fullName !== "Venue TBD") {
+    return scoreboardVenue.fullName.trim();
+  }
+  if (tournamentName.trim() && tournamentName !== "Unnamed Tournament") {
+    return `${tournamentName.trim()} golf`;
+  }
+  return null;
+}
+
+function mergeVenueDisplay(
+  core: CoreVenueResponse | null,
+  scoreboard: { fullName: string; address: TournamentVenueAddress | null },
+): { venueName: string; venueFullName: string; venueAddress: TournamentVenueAddress | null } {
+  const full = core?.fullName?.trim() || scoreboard.fullName;
+  const addr = core?.address ?? scoreboard.address;
+  return {
+    venueName: full,
+    venueFullName: full,
+    venueAddress: addr?.city || addr?.state || addr?.country ? addr : null,
+  };
 }
 
 function getDetailUrl(event: EspnEvent) {
   return event.links?.find((link) => link.rel?.includes("details"))?.href;
 }
 
+function getTournamentName(event: EspnEvent) {
+  return event.shortName?.trim() || event.name?.trim() || "Unnamed Tournament";
+}
+
+function getShortName(event: EspnEvent) {
+  return event.shortName?.trim() || event.name?.trim() || "Event";
+}
+
 export async function GET(request: NextRequest) {
-  const tourId = request.nextUrl.searchParams.get("tourId") ?? "pga";
+  const tourParam = request.nextUrl.searchParams.get("tourId") ?? "all";
   const week = request.nextUrl.searchParams.get("week");
   if (!week) {
     return NextResponse.json({ error: "Missing 'week' query parameter." }, { status: 400 });
   }
 
-  const weekRange = parseDateRange(week);
-  if (!weekRange) {
+  const monday = normalizeWeekToMondayUTC(week);
+  if (!monday) {
     return NextResponse.json({ error: "Invalid 'week'. Expected YYYY-MM-DD." }, { status: 400 });
   }
 
-  const espnRange = toEspnDateRange(weekRange.start, weekRange.end);
-  const scoreboardUrl = `${ESPN_BASE_URL}/${encodeURIComponent(tourId)}/scoreboard?dates=${espnRange}`;
+  const weekEnd = getSundayEndUTC(monday);
+  const datesParam = midWeekDateFromMonday(monday);
 
-  const espnResponse = await fetch(scoreboardUrl, {
-    cache: "no-store",
-  });
+  const toursToFetch: GolfTourId[] =
+    tourParam === "all"
+      ? [...GOLF_TOURS.map((t) => t.id)]
+      : VALID_TOUR_IDS.has(tourParam)
+        ? [tourParam as GolfTourId]
+        : [];
 
-  if (!espnResponse.ok) {
+  if (toursToFetch.length === 0) {
     return NextResponse.json(
-      { error: "Failed to fetch ESPN scoreboard data." },
-      { status: espnResponse.status },
+      { error: `Invalid tourId. Use all or one of: ${[...VALID_TOUR_IDS].join(", ")}` },
+      { status: 400 },
     );
   }
 
-  const data = (await espnResponse.json()) as EspnScoreboardResponse;
-  const espnEvents = data.events ?? [];
-
-  const filtered = espnEvents.filter((event) =>
-    inRequestedWeek(event.date, weekRange.start, weekRange.end),
+  const rawByTour = await Promise.all(
+    toursToFetch.map(async (tid) => {
+      const events = await fetchScoreboardEvents(tid, datesParam);
+      return events.map((e) => ({ event: e, tourId: tid }));
+    }),
   );
 
+  const flat = rawByTour.flat();
+  const seen = new Set<string>();
+  const merged: Array<{ event: EspnEvent; tourId: string }> = [];
+  for (const row of flat) {
+    const eid = row.event.id ?? "";
+    const key = `${row.tourId}:${eid}`;
+    if (eid && seen.has(key)) continue;
+    if (eid) seen.add(key);
+    if (!inRequestedWeek(row.event.date, monday, weekEnd)) continue;
+    merged.push(row);
+  }
+
+  tournamentsLog("merged events", { count: merged.length, datesParam });
+
   const events: TournamentEvent[] = [];
-  for (const event of filtered) {
-    const venueName = getVenueName(event);
-    const geocode = venueName === "Venue TBD" ? null : await geocodeVenue(venueName);
-    const status = getStatus(event.status?.type);
-    const name = event.shortName?.trim() || event.name?.trim() || "Unnamed Tournament";
+
+  for (const { event, tourId } of merged) {
+    const eventId = event.id;
+    if (!eventId) continue;
+
+    const name = getTournamentName(event);
+    const shortName = getShortName(event);
+    const scoreboardVenue = getVenueFromScoreboard(event);
+    const { venue: coreVenue, purse: corePurse } = await fetchCoreVenueAndPurse(tourId, eventId);
+    const { venueName, venueFullName, venueAddress } = mergeVenueDisplay(coreVenue, scoreboardVenue);
+
+    const prizeFallback = event.competitions?.[0]?.prizes?.[0]?.value;
+    const purse = corePurse ?? prizeFallback ?? null;
+
+    const geoQ = buildGeocodeQuery(coreVenue, scoreboardVenue, name);
+    const geocode = geoQ ? await geocodeQuery(geoQ) : null;
+
+    const st = getStatusFromEspn(event.status?.type);
+    const competitors = mapCompetitors(event.competitions?.[0]?.competitors);
+    const endDate = event.endDate ?? null;
 
     events.push({
-      id: event.id ?? `${name}-${event.date ?? Math.random().toString(36).slice(2)}`,
+      id: `${tourId}:${eventId}`,
+      tourId,
       name,
+      shortName,
       venueName,
-      dateLabel: formatDateLabel(event.date),
-      status: status.status,
-      statusLabel: status.label,
+      venueFullName,
+      venueAddress,
+      date: event.date ?? null,
+      endDate,
+      dateLabel: formatDateRangeLabel(event.date, endDate),
+      status: st.status,
+      statusLabel: st.label,
+      statusTypeName: st.statusTypeName,
       detailUrl: getDetailUrl(event),
       lat: geocode?.lat ?? null,
       lng: geocode?.lng ?? null,
+      purse,
+      competitors,
     });
   }
 
   const body: TournamentApiResponse = {
-    tourId,
+    tourId: tourParam,
     week,
     events,
   };
+
+  tournamentsLog("response", {
+    tourId: tourParam,
+    week,
+    eventCount: events.length,
+  });
 
   return NextResponse.json(body);
 }
