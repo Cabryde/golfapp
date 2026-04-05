@@ -24,3 +24,133 @@ body {
   color: var(--foreground);
   font-family: Arial, Helvetica, sans-serif;
 }
+
+.event-marker-dot {
+  display: block;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: #10b981;
+  border: 2px solid #064e3b;
+  box-shadow: 0 0 0 4px rgba(16, 185, 129, 0.2);
+}
+
+.event-popup .leaflet-popup-content {
+  margin: 10px 12px;
+}
+
+.event-popup .leaflet-popup-content-wrapper {
+  border-radius: 16px;
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+.golf-dashboard {
+  --golf-bg: #090e0b;
+  --golf-card: #0f1811;
+  --golf-card2: #141f18;
+  --golf-border: #1a2e21;
+  --golf-green: #1e4d2c;
+  --golf-green-mid: #2d7a45;
+  --golf-green-light: #4ade80;
+  --golf-gold: #fbbf24;
+  --golf-white: #edfff4;
+  --golf-muted: #7aaa8a;
+  --golf-red: #f87171;
+  --golf-blue: #60a5fa;
+  --golf-shadow: 0 4px 24px rgba(0, 0, 0, 0.5);
+}
+
+.golf-dashboard .golf-card-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+}
+
+@media (min-width: 800px) {
+  .golf-dashboard .golf-card-grid {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .golf-dashboard .golf-card-panel {
+    border-right: 1px solid var(--golf-border);
+    border-bottom: 1px solid var(--golf-border);
+  }
+
+  .golf-dashboard .golf-card-panel:nth-child(2n) {
+    border-right: none;
+  }
+
+  .golf-dashboard .golf-card-panel:nth-last-child(-n + 2) {
+    border-bottom: none;
+  }
+}
+
+@media (max-width: 799px) {
+  .golf-dashboard .golf-card-panel {
+    border-bottom: 1px solid var(--golf-border);
+  }
+
+  .golf-dashboard .golf-card-panel:last-child {
+    border-bottom: none;
+  }
+}
+
+@keyframes golf-live-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.3;
+  }
+}
+
+.golf-live-dot {
+  animation: golf-live-pulse 1.5s ease-in-out infinite;
+}
+
+@keyframes golf-marker-pulse {
+  0% {
+    transform: scale(1);
+    opacity: 0.7;
+  }
+  100% {
+    transform: scale(3);
+    opacity: 0;
+  }
+}
+
+.golf-marker-pulse-ring {
+  animation: golf-marker-pulse 2s ease-out infinite;
+}
+
+.golf-map-marker-root {
+  background: transparent;
+  border: none;
+}
+
+.golf-card-flash {
+  animation: golf-card-highlight 3s ease-out;
+}
+
+@keyframes golf-card-highlight {
+  0%,
+  40% {
+    border-color: var(--golf-gold);
+    box-shadow: 0 0 20px rgba(251, 191, 36, 0.2);
+  }
+  100% {
+    border-color: var(--golf-border);
+    box-shadow: var(--golf-shadow);
+  }
+}
+
+.golf-event-popup .leaflet-popup-content {
+  margin: 10px 12px;
+}
+
+.golf-event-popup .leaflet-popup-content-wrapper {
+  border-radius: 12px;
+}
